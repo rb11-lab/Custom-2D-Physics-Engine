@@ -1,0 +1,114 @@
+name: Windows x64 build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-x64-release:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure clean Release build
+        shell: cmd
+        run: |
+          cmake -S . -B build/windows-x64-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_APP=ON -DSDL3_USE_SYSTEM=OFF
+
+      - name: Build
+        shell: cmd
+        run: cmake --build build/windows-x64-release --config Release
+
+      - name: Run automated tests
+        shell: cmd
+        run: ctest --test-dir build/windows-x64-release -C Release --output-on-failure
+
+      - name: Create Windows x64 ZIP
+        shell: cmd
+        run: cmake --build build/windows-x64-release --config Release --target package_windows_x64
+
+      - name: Extract and verify portable package dependencies
+        shell: pwsh
+        run: |
+          $packageZip = "build/windows-x64-release/Custom2DPhysicsEngine-windows-x64.zip"
+          if (-not (Test-Path $packageZip)) { throw "Portable ZIP was not created" }
+
+          $extractDir = "build/windows-x64-release/package-verified"
+          Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $extractDir | Out-Null
+          tar -xf $packageZip -C $extractDir
+
+          $exe = Get-ChildItem $extractDir -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe) { throw "No executable found in extracted package" }
+          $dlls = Get-ChildItem $extractDir -Filter "*.dll"
+
+          if (-not ($dlls.Name -contains "SDL3.dll")) { throw "SDL3.dll missing from package" }
+
+          $systemDllNames = @(
+            "kernel32.dll","ntdll.dll","user32.dll","gdi32.dll","advapi32.dll","imm32.dll",
+            "shell32.dll","ole32.dll","oleaut32.dll","setupapi.dll","version.dll","winmm.dll"
+          )
+          $runtimeDllNames = @(
+            "msvcp140.dll","msvcp140_1.dll","msvcp140_2.dll","vcruntime140.dll",
+            "vcruntime140_1.dll","vcruntime140_2.dll","concrt140.dll","ucrtbase.dll"
+          )
+          $packageDllNames = @($dlls.Name) + $exe.Name
+          $packageDllNamesLower = @($packageDllNames | ForEach-Object { $_.ToLowerInvariant() })
+
+          $dumpbinCommand = Get-Command dumpbin.exe -ErrorAction Stop
+          $dumpbinPath = $dumpbinCommand.Source
+
+          $env:PATH = "$($exe.Directory.FullName);$env:SystemRoot\System32;$env:SystemRoot"
+
+          foreach ($binary in @($exe) + $dlls) {
+            $output = & $dumpbinPath /DEPENDENTS $binary.FullName 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin.exe failed for $($binary.Name) with exit code $LASTEXITCODE"
+            }
+            foreach ($line in $output) {
+              if ($line -match "^\s*([A-Za-z0-9_.+-]+\.dll)\s*$") {
+                $dependency = $Matches[1].ToLowerInvariant()
+                if ($dependency.StartsWith("api-ms-win-")) { continue }
+                if ($systemDllNames -contains $dependency) {
+                  continue
+                }
+                if ($dependency -notin $packageDllNamesLower) {
+                  if ($runtimeDllNames -contains $dependency) {
+                    throw "Required MSVC runtime dependency '$dependency' missing from package"
+                  }
+                  $systemDll = Get-ChildItem "$env:SystemRoot\System32\$dependency" -ErrorAction SilentlyContinue
+                  if (-not $systemDll) {
+                    $systemDll = Get-ChildItem "$env:SystemRoot\SysWOW64\$dependency" -ErrorAction SilentlyContinue
+                  }
+                  if (-not $systemDll) {
+                    throw "Missing package or system dependency '$dependency' for $($binary.Name)"
+                  }
+                }
+              }
+
+            }
+          }
+
+          $process = Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru
+          $process.WaitForExit(3000)
+          if ($process.HasExited) {
+            if ($process.ExitCode -ne 0) {
+              throw "Portable executable exited unexpectedly with error code $($process.ExitCode)"
+            }
+            throw "Portable executable exited unexpectedly before the 3-second launch check completed"
+          }
+          Stop-Process -Id $process.Id -Force
+
+      - name: Upload portable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Custom2DPhysicsEngine-windows-x64
+          path: build/windows-x64-release/Custom2DPhysicsEngine-windows-x64.zip
+          if-no-files-found: error
